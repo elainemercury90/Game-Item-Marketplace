@@ -196,16 +196,41 @@
   )
 )
 
-;; (define-public (batch-transfer (from principal) (to principal) (transfers (list 10 {item-id: uint, amount: uint})))
-;;   (fold check-and-transfer transfers (ok true))
-;; )
+(define-public (batch-transfer (from principal) (to principal) (transfers (list 10 {item-id: uint, amount: uint})))
+  (get result (fold check-and-transfer-helper transfers {from: from, to: to, result: (ok true)}))
+)
 
-;; (define-private (check-and-transfer (transfer-data {item-id: uint, amount: uint}) (previous-result (response bool uint)))
-;;   (match previous-result
-;;     success (transfer tx-sender (get to transfer-data) (get item-id transfer-data) (get amount transfer-data))
-;;     error (err error)
-;;   )
-;; )
+(define-private (check-and-transfer-helper (transfer-data {item-id: uint, amount: uint}) (accumulator {from: principal, to: principal, result: (response bool uint)}))
+  (match (get result accumulator)
+    success (merge accumulator {result: (transfer (get from accumulator) (get to accumulator) (get item-id transfer-data) (get amount transfer-data))})
+    error accumulator
+  )
+)
+
+(define-public (batch-approve (operator principal) (approvals (list 10 {item-id: uint, approved: bool})))
+  (get result (fold check-and-approve-helper approvals {operator: operator, result: (ok true)}))
+)
+
+(define-private (check-and-approve-helper (approval-data {item-id: uint, approved: bool}) (accumulator {operator: principal, result: (response bool uint)}))
+  (match (get result accumulator)
+    success (merge accumulator {result: (set-approval (get operator accumulator) (get item-id approval-data) (get approved approval-data))})
+    error accumulator
+  )
+)
+
+(define-public (batch-mint (item-id uint) (recipients (list 10 {recipient: principal, amount: uint})))
+  (let ((item (unwrap! (map-get? game-items { item-id: item-id }) ERR_ITEM_NOT_FOUND)))
+    (asserts! (is-eq tx-sender (get creator item)) ERR_NOT_AUTHORIZED)
+    (get result (fold check-and-mint-helper recipients {item-id: item-id, result: (ok true)}))
+  )
+)
+
+(define-private (check-and-mint-helper (mint-data {recipient: principal, amount: uint}) (accumulator {item-id: uint, result: (response bool uint)}))
+  (match (get result accumulator)
+    success (merge accumulator {result: (mint-additional (get item-id accumulator) (get amount mint-data) (get recipient mint-data))})
+    error accumulator
+  )
+)
 
 (define-read-only (get-item (item-id uint))
   (map-get? game-items { item-id: item-id })
@@ -246,7 +271,10 @@
   )
 )
 
-;; Helper function for max since Clarity does not have a built-in max
+
 (define-private (max-helper (a uint) (b uint))
   (if (>= a b) a b)
 )
+
+
+
