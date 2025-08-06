@@ -9,6 +9,9 @@
 (define-constant ERR_INVALID_AMOUNT (err u107))
 (define-constant ERR_SELF_BID (err u108))
 (define-constant ERR_TRANSFER_FAILED (err u109))
+(define-constant ERR_TRADE_NOT_FOUND (err u110))
+(define-constant ERR_TRADE_EXPIRED (err u111))
+(define-constant ERR_SELF_TRADE (err u112))
 
 (define-map game-items 
   { item-id: uint } 
@@ -44,8 +47,23 @@
   }
 )
 
+(define-map trades 
+  { trade-id: uint } 
+  { 
+    proposer: principal,
+    proposed-item-id: uint,
+    proposed-amount: uint,
+    requested-item-id: uint,
+    requested-amount: uint,
+    counterparty: principal,
+    expiry-block: uint,
+    active: bool
+  }
+)
+
 (define-data-var next-item-id uint u1)
 (define-data-var next-auction-id uint u1)
+(define-data-var next-trade-id uint u1)
 
 (define-public (create-item (name (string-ascii 50)) (total-supply uint) (item-type (string-ascii 20)))
   (let ((item-id (var-get next-item-id)))
@@ -232,6 +250,86 @@
   )
 )
 
+(define-public (propose-trade (proposed-item-id uint) (proposed-amount uint) (requested-item-id uint) (requested-amount uint) (counterparty principal) (duration uint))
+  (let ((trade-id (var-get next-trade-id))
+        (proposer-balance (default-to u0 (get balance (map-get? item-balances { owner: tx-sender, item-id: proposed-item-id })))))
+    (asserts! (is-some (map-get? game-items { item-id: proposed-item-id })) ERR_ITEM_NOT_FOUND)
+    (asserts! (is-some (map-get? game-items { item-id: requested-item-id })) ERR_ITEM_NOT_FOUND)
+    (asserts! (>= proposer-balance proposed-amount) ERR_INSUFFICIENT_BALANCE)
+    (asserts! (> proposed-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> requested-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> duration u0) ERR_INVALID_AMOUNT)
+    (asserts! (not (is-eq tx-sender counterparty)) ERR_SELF_TRADE)
+    (map-set item-balances 
+      { owner: tx-sender, item-id: proposed-item-id }
+      { balance: (- proposer-balance proposed-amount) }
+    )
+    (map-set trades 
+      { trade-id: trade-id }
+      { 
+        proposer: tx-sender,
+        proposed-item-id: proposed-item-id,
+        proposed-amount: proposed-amount,
+        requested-item-id: requested-item-id,
+        requested-amount: requested-amount,
+        counterparty: counterparty,
+        expiry-block: (+ stacks-block-height duration),
+        active: true
+      }
+    )
+    (var-set next-trade-id (+ trade-id u1))
+    (ok trade-id)
+  )
+)
+
+(define-public (accept-trade (trade-id uint))
+  (let ((trade (unwrap! (map-get? trades { trade-id: trade-id }) ERR_TRADE_NOT_FOUND)))
+    (asserts! (get active trade) ERR_TRADE_EXPIRED)
+    (asserts! (< stacks-block-height (get expiry-block trade)) ERR_TRADE_EXPIRED)
+    (asserts! (is-eq tx-sender (get counterparty trade)) ERR_NOT_AUTHORIZED)
+    (let ((counterparty-balance (default-to u0 (get balance (map-get? item-balances { owner: tx-sender, item-id: (get requested-item-id trade) }))))
+          (proposer-requested-balance (default-to u0 (get balance (map-get? item-balances { owner: (get proposer trade), item-id: (get requested-item-id trade) }))))
+          (proposer-balance (default-to u0 (get balance (map-get? item-balances { owner: (get proposer trade), item-id: (get proposed-item-id trade) })))))
+      (asserts! (>= counterparty-balance (get requested-amount trade)) ERR_INSUFFICIENT_BALANCE)
+      (map-set item-balances 
+        { owner: tx-sender, item-id: (get requested-item-id trade) }
+        { balance: (- counterparty-balance (get requested-amount trade)) }
+      )
+      (map-set item-balances 
+        { owner: (get proposer trade), item-id: (get requested-item-id trade) }
+        { balance: (+ proposer-requested-balance (get requested-amount trade)) }
+      )
+      (map-set item-balances 
+        { owner: tx-sender, item-id: (get proposed-item-id trade) }
+        { balance: (+ (default-to u0 (get balance (map-get? item-balances { owner: tx-sender, item-id: (get proposed-item-id trade) }))) (get proposed-amount trade)) }
+      )
+      (map-set trades 
+        { trade-id: trade-id }
+        (merge trade { active: false })
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (cancel-trade (trade-id uint))
+  (let ((trade (unwrap! (map-get? trades { trade-id: trade-id }) ERR_TRADE_NOT_FOUND)))
+    (asserts! (get active trade) ERR_TRADE_EXPIRED)
+    (asserts! (or (is-eq tx-sender (get proposer trade)) (>= stacks-block-height (get expiry-block trade))) ERR_NOT_AUTHORIZED)
+    (let ((proposer-balance (default-to u0 (get balance (map-get? item-balances { owner: (get proposer trade), item-id: (get proposed-item-id trade) })))))
+      (map-set item-balances 
+        { owner: (get proposer trade), item-id: (get proposed-item-id trade) }
+        { balance: (+ proposer-balance (get proposed-amount trade)) }
+      )
+      (map-set trades 
+        { trade-id: trade-id }
+        (merge trade { active: false })
+      )
+      (ok true)
+    )
+  )
+)
+
 (define-read-only (get-item (item-id uint))
   (map-get? game-items { item-id: item-id })
 )
@@ -256,6 +354,21 @@
   (var-get next-auction-id)
 )
 
+(define-read-only (get-trade (trade-id uint))
+  (map-get? trades { trade-id: trade-id })
+)
+
+(define-read-only (get-next-trade-id)
+  (var-get next-trade-id)
+)
+
+(define-read-only (is-trade-active (trade-id uint))
+  (match (map-get? trades { trade-id: trade-id })
+    trade (and (get active trade) (< stacks-block-height (get expiry-block trade)))
+    false
+  )
+)
+
 (define-read-only (get-balances-batch (owner principal) (item-ids (list 10 uint)))
   (map get-balance-for-owner item-ids)
 )
@@ -275,6 +388,3 @@
 (define-private (max-helper (a uint) (b uint))
   (if (>= a b) a b)
 )
-
-
-
