@@ -12,6 +12,7 @@
 (define-constant ERR_TRADE_NOT_FOUND (err u110))
 (define-constant ERR_TRADE_EXPIRED (err u111))
 (define-constant ERR_SELF_TRADE (err u112))
+(define-constant ERR_INVALID_FEE (err u113))
 
 (define-map game-items 
   { item-id: uint } 
@@ -61,6 +62,13 @@
   }
 )
 
+(define-map fee-balances 
+  { recipient: principal } 
+  { balance: uint }
+)
+
+(define-data-var marketplace-fee-rate uint u250)
+(define-data-var creator-royalty-rate uint u500)
 (define-data-var next-item-id uint u1)
 (define-data-var next-auction-id uint u1)
 (define-data-var next-trade-id uint u1)
@@ -190,8 +198,22 @@
     (asserts! (get active auction) ERR_AUCTION_ENDED)
     (asserts! (>= stacks-block-height (get end-block auction)) ERR_AUCTION_ACTIVE)
     (match (get highest-bidder auction)
-      winner (begin
-        (unwrap! (as-contract (stx-transfer? (get current-bid auction) tx-sender (get seller auction))) ERR_TRANSFER_FAILED)
+      winner (let ((sale-price (get current-bid auction))
+                   (item (unwrap! (map-get? game-items { item-id: (get item-id auction) }) ERR_ITEM_NOT_FOUND))
+                   (marketplace-fee (/ (* sale-price (var-get marketplace-fee-rate)) u10000))
+                   (creator-royalty (/ (* sale-price (var-get creator-royalty-rate)) u10000))
+                   (seller-amount (- (- sale-price marketplace-fee) creator-royalty)))
+        (unwrap! (as-contract (stx-transfer? seller-amount tx-sender (get seller auction))) ERR_TRANSFER_FAILED)
+        (unwrap! (as-contract (stx-transfer? marketplace-fee tx-sender CONTRACT_OWNER)) ERR_TRANSFER_FAILED)
+        (unwrap! (as-contract (stx-transfer? creator-royalty tx-sender (get creator item))) ERR_TRANSFER_FAILED)
+        (map-set fee-balances 
+          { recipient: CONTRACT_OWNER }
+          { balance: (+ (default-to u0 (get balance (map-get? fee-balances { recipient: CONTRACT_OWNER }))) marketplace-fee) }
+        )
+        (map-set fee-balances 
+          { recipient: (get creator item) }
+          { balance: (+ (default-to u0 (get balance (map-get? fee-balances { recipient: (get creator item) }))) creator-royalty) }
+        )
         (let ((winner-balance (default-to u0 (get balance (map-get? item-balances { owner: winner, item-id: (get item-id auction) })))))
           (map-set item-balances 
             { owner: winner, item-id: (get item-id auction) }
@@ -330,6 +352,48 @@
   )
 )
 
+(define-public (set-marketplace-fee-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (<= new-rate u1000) ERR_INVALID_FEE)
+    (var-set marketplace-fee-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (set-creator-royalty-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (<= new-rate u2000) ERR_INVALID_FEE)
+    (var-set creator-royalty-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (withdraw-fees (amount uint))
+  (let ((current-balance (default-to u0 (get balance (map-get? fee-balances { recipient: tx-sender })))))
+    (asserts! (>= current-balance amount) ERR_INSUFFICIENT_BALANCE)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (map-set fee-balances 
+      { recipient: tx-sender }
+      { balance: (- current-balance amount) }
+    )
+    (unwrap! (stx-transfer? amount (as-contract tx-sender) tx-sender) ERR_TRANSFER_FAILED)
+    (ok true)
+  )
+)
+
+(define-public (calculate-fees (sale-price uint))
+  (let ((marketplace-fee (/ (* sale-price (var-get marketplace-fee-rate)) u10000))
+        (creator-royalty (/ (* sale-price (var-get creator-royalty-rate)) u10000)))
+    (ok {
+      marketplace-fee: marketplace-fee,
+      creator-royalty: creator-royalty,
+      seller-amount: (- (- sale-price marketplace-fee) creator-royalty)
+    })
+  )
+)
+
 (define-read-only (get-item (item-id uint))
   (map-get? game-items { item-id: item-id })
 )
@@ -367,6 +431,18 @@
     trade (and (get active trade) (< stacks-block-height (get expiry-block trade)))
     false
   )
+)
+
+(define-read-only (get-fee-balance (recipient principal))
+  (default-to u0 (get balance (map-get? fee-balances { recipient: recipient })))
+)
+
+(define-read-only (get-marketplace-fee-rate)
+  (var-get marketplace-fee-rate)
+)
+
+(define-read-only (get-creator-royalty-rate)
+  (var-get creator-royalty-rate)
 )
 
 (define-read-only (get-balances-batch (owner principal) (item-ids (list 10 uint)))
