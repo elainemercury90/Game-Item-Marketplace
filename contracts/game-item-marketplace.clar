@@ -13,6 +13,9 @@
 (define-constant ERR_TRADE_EXPIRED (err u111))
 (define-constant ERR_SELF_TRADE (err u112))
 (define-constant ERR_INVALID_FEE (err u113))
+(define-constant ERR_LISTING_NOT_FOUND (err u114))
+(define-constant ERR_LISTING_INACTIVE (err u115))
+(define-constant ERR_SELF_PURCHASE (err u116))
 
 (define-map game-items 
   { item-id: uint } 
@@ -67,11 +70,23 @@
   { balance: uint }
 )
 
+(define-map listings 
+  { listing-id: uint } 
+  { 
+    item-id: uint,
+    seller: principal,
+    amount: uint,
+    price: uint,
+    active: bool
+  }
+)
+
 (define-data-var marketplace-fee-rate uint u250)
 (define-data-var creator-royalty-rate uint u500)
 (define-data-var next-item-id uint u1)
 (define-data-var next-auction-id uint u1)
 (define-data-var next-trade-id uint u1)
+(define-data-var next-listing-id uint u1)
 
 (define-public (create-item (name (string-ascii 50)) (total-supply uint) (item-type (string-ascii 20)))
   (let ((item-id (var-get next-item-id)))
@@ -394,6 +409,99 @@
   )
 )
 
+(define-public (create-listing (item-id uint) (amount uint) (price uint))
+  (let ((listing-id (var-get next-listing-id))
+        (seller-balance (default-to u0 (get balance (map-get? item-balances { owner: tx-sender, item-id: item-id })))))
+    (asserts! (is-some (map-get? game-items { item-id: item-id })) ERR_ITEM_NOT_FOUND)
+    (asserts! (>= seller-balance amount) ERR_INSUFFICIENT_BALANCE)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> price u0) ERR_INVALID_AMOUNT)
+    (map-set item-balances 
+      { owner: tx-sender, item-id: item-id }
+      { balance: (- seller-balance amount) }
+    )
+    (map-set listings 
+      { listing-id: listing-id }
+      { 
+        item-id: item-id,
+        seller: tx-sender,
+        amount: amount,
+        price: price,
+        active: true
+      }
+    )
+    (var-set next-listing-id (+ listing-id u1))
+    (ok listing-id)
+  )
+)
+
+(define-public (purchase-listing (listing-id uint))
+  (let ((listing (unwrap! (map-get? listings { listing-id: listing-id }) ERR_LISTING_NOT_FOUND)))
+    (asserts! (get active listing) ERR_LISTING_INACTIVE)
+    (asserts! (not (is-eq tx-sender (get seller listing))) ERR_SELF_PURCHASE)
+    (let ((item (unwrap! (map-get? game-items { item-id: (get item-id listing) }) ERR_ITEM_NOT_FOUND))
+          (sale-price (get price listing))
+          (marketplace-fee (/ (* sale-price (var-get marketplace-fee-rate)) u10000))
+          (creator-royalty (/ (* sale-price (var-get creator-royalty-rate)) u10000))
+          (seller-amount (- (- sale-price marketplace-fee) creator-royalty)))
+      (unwrap! (stx-transfer? sale-price tx-sender (as-contract tx-sender)) ERR_TRANSFER_FAILED)
+      (unwrap! (as-contract (stx-transfer? seller-amount tx-sender (get seller listing))) ERR_TRANSFER_FAILED)
+      (unwrap! (as-contract (stx-transfer? marketplace-fee tx-sender CONTRACT_OWNER)) ERR_TRANSFER_FAILED)
+      (unwrap! (as-contract (stx-transfer? creator-royalty tx-sender (get creator item))) ERR_TRANSFER_FAILED)
+      (map-set fee-balances 
+        { recipient: CONTRACT_OWNER }
+        { balance: (+ (default-to u0 (get balance (map-get? fee-balances { recipient: CONTRACT_OWNER }))) marketplace-fee) }
+      )
+      (map-set fee-balances 
+        { recipient: (get creator item) }
+        { balance: (+ (default-to u0 (get balance (map-get? fee-balances { recipient: (get creator item) }))) creator-royalty) }
+      )
+      (let ((buyer-balance (default-to u0 (get balance (map-get? item-balances { owner: tx-sender, item-id: (get item-id listing) })))))
+        (map-set item-balances 
+          { owner: tx-sender, item-id: (get item-id listing) }
+          { balance: (+ buyer-balance (get amount listing)) }
+        )
+      )
+      (map-set listings 
+        { listing-id: listing-id }
+        (merge listing { active: false })
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (cancel-listing (listing-id uint))
+  (let ((listing (unwrap! (map-get? listings { listing-id: listing-id }) ERR_LISTING_NOT_FOUND)))
+    (asserts! (get active listing) ERR_LISTING_INACTIVE)
+    (asserts! (is-eq tx-sender (get seller listing)) ERR_NOT_AUTHORIZED)
+    (let ((seller-balance (default-to u0 (get balance (map-get? item-balances { owner: (get seller listing), item-id: (get item-id listing) })))))
+      (map-set item-balances 
+        { owner: (get seller listing), item-id: (get item-id listing) }
+        { balance: (+ seller-balance (get amount listing)) }
+      )
+      (map-set listings 
+        { listing-id: listing-id }
+        (merge listing { active: false })
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (update-listing-price (listing-id uint) (new-price uint))
+  (let ((listing (unwrap! (map-get? listings { listing-id: listing-id }) ERR_LISTING_NOT_FOUND)))
+    (asserts! (get active listing) ERR_LISTING_INACTIVE)
+    (asserts! (is-eq tx-sender (get seller listing)) ERR_NOT_AUTHORIZED)
+    (asserts! (> new-price u0) ERR_INVALID_AMOUNT)
+    (map-set listings 
+      { listing-id: listing-id }
+      (merge listing { price: new-price })
+    )
+    (ok true)
+  )
+)
+
 (define-read-only (get-item (item-id uint))
   (map-get? game-items { item-id: item-id })
 )
@@ -443,6 +551,21 @@
 
 (define-read-only (get-creator-royalty-rate)
   (var-get creator-royalty-rate)
+)
+
+(define-read-only (get-listing (listing-id uint))
+  (map-get? listings { listing-id: listing-id })
+)
+
+(define-read-only (get-next-listing-id)
+  (var-get next-listing-id)
+)
+
+(define-read-only (is-listing-active (listing-id uint))
+  (match (map-get? listings { listing-id: listing-id })
+    listing (get active listing)
+    false
+  )
 )
 
 (define-read-only (get-balances-batch (owner principal) (item-ids (list 10 uint)))
