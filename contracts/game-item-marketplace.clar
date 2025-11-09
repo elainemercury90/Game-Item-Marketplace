@@ -17,6 +17,10 @@
 (define-constant ERR_LISTING_INACTIVE (err u115))
 (define-constant ERR_SELF_PURCHASE (err u116))
 
+(define-constant ERR_OFFER_NOT_FOUND (err u117))
+(define-constant ERR_OFFER_INACTIVE (err u118))
+(define-constant ERR_OFFER_EXPIRED (err u119))
+
 (define-map game-items 
   { item-id: uint } 
   { 
@@ -81,12 +85,25 @@
   }
 )
 
+(define-map offers 
+  { offer-id: uint } 
+  { 
+    item-id: uint,
+    buyer: principal,
+    amount: uint,
+    price: uint,
+    expiry-block: uint,
+    active: bool
+  }
+)
+
 (define-data-var marketplace-fee-rate uint u250)
 (define-data-var creator-royalty-rate uint u500)
 (define-data-var next-item-id uint u1)
 (define-data-var next-auction-id uint u1)
 (define-data-var next-trade-id uint u1)
 (define-data-var next-listing-id uint u1)
+(define-data-var next-offer-id uint u1)
 
 (define-public (create-item (name (string-ascii 50)) (total-supply uint) (item-type (string-ascii 20)))
   (let ((item-id (var-get next-item-id)))
@@ -502,6 +519,84 @@
   )
 )
 
+(define-public (create-offer (item-id uint) (amount uint) (price uint) (duration uint))
+  (let ((offer-id (var-get next-offer-id)))
+    (asserts! (is-some (map-get? game-items { item-id: item-id })) ERR_ITEM_NOT_FOUND)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> price u0) ERR_INVALID_AMOUNT)
+    (asserts! (> duration u0) ERR_INVALID_AMOUNT)
+    (unwrap! (stx-transfer? price tx-sender (as-contract tx-sender)) ERR_TRANSFER_FAILED)
+    (map-set offers 
+      { offer-id: offer-id }
+      { 
+        item-id: item-id,
+        buyer: tx-sender,
+        amount: amount,
+        price: price,
+        expiry-block: (+ stacks-block-height duration),
+        active: true
+      }
+    )
+    (var-set next-offer-id (+ offer-id u1))
+    (ok offer-id)
+  )
+)
+
+(define-public (accept-offer (offer-id uint))
+  (let ((offer (unwrap! (map-get? offers { offer-id: offer-id }) ERR_OFFER_NOT_FOUND)))
+    (asserts! (get active offer) ERR_OFFER_INACTIVE)
+    (asserts! (< stacks-block-height (get expiry-block offer)) ERR_OFFER_EXPIRED)
+    (let ((seller tx-sender)
+          (seller-balance (default-to u0 (get balance (map-get? item-balances { owner: tx-sender, item-id: (get item-id offer) }))))
+          (item (unwrap! (map-get? game-items { item-id: (get item-id offer) }) ERR_ITEM_NOT_FOUND))
+          (sale-price (get price offer))
+          (marketplace-fee (/ (* sale-price (var-get marketplace-fee-rate)) u10000))
+          (creator-royalty (/ (* sale-price (var-get creator-royalty-rate)) u10000))
+          (seller-amount (- (- sale-price marketplace-fee) creator-royalty)))
+      (asserts! (>= seller-balance (get amount offer)) ERR_INSUFFICIENT_BALANCE)
+      (map-set item-balances 
+        { owner: seller, item-id: (get item-id offer) }
+        { balance: (- seller-balance (get amount offer)) }
+      )
+      (unwrap! (as-contract (stx-transfer? seller-amount tx-sender seller)) ERR_TRANSFER_FAILED)
+      (unwrap! (as-contract (stx-transfer? marketplace-fee tx-sender CONTRACT_OWNER)) ERR_TRANSFER_FAILED)
+      (unwrap! (as-contract (stx-transfer? creator-royalty tx-sender (get creator item))) ERR_TRANSFER_FAILED)
+      (map-set fee-balances 
+        { recipient: CONTRACT_OWNER }
+        { balance: (+ (default-to u0 (get balance (map-get? fee-balances { recipient: CONTRACT_OWNER }))) marketplace-fee) }
+      )
+      (map-set fee-balances 
+        { recipient: (get creator item) }
+        { balance: (+ (default-to u0 (get balance (map-get? fee-balances { recipient: (get creator item) }))) creator-royalty) }
+      )
+      (let ((buyer-balance (default-to u0 (get balance (map-get? item-balances { owner: (get buyer offer), item-id: (get item-id offer) })))))
+        (map-set item-balances 
+          { owner: (get buyer offer), item-id: (get item-id offer) }
+          { balance: (+ buyer-balance (get amount offer)) }
+        )
+      )
+      (map-set offers 
+        { offer-id: offer-id }
+        (merge offer { active: false })
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (cancel-offer (offer-id uint))
+  (let ((offer (unwrap! (map-get? offers { offer-id: offer-id }) ERR_OFFER_NOT_FOUND)))
+    (asserts! (get active offer) ERR_OFFER_INACTIVE)
+    (asserts! (or (is-eq tx-sender (get buyer offer)) (>= stacks-block-height (get expiry-block offer))) ERR_NOT_AUTHORIZED)
+    (map-set offers 
+      { offer-id: offer-id }
+      (merge offer { active: false })
+    )
+    (unwrap! (as-contract (stx-transfer? (get price offer) tx-sender (get buyer offer))) ERR_TRANSFER_FAILED)
+    (ok true)
+  )
+)
+
 (define-read-only (get-item (item-id uint))
   (map-get? game-items { item-id: item-id })
 )
@@ -564,6 +659,21 @@
 (define-read-only (is-listing-active (listing-id uint))
   (match (map-get? listings { listing-id: listing-id })
     listing (get active listing)
+    false
+  )
+)
+
+(define-read-only (get-offer (offer-id uint))
+  (map-get? offers { offer-id: offer-id })
+)
+
+(define-read-only (get-next-offer-id)
+  (var-get next-offer-id)
+)
+
+(define-read-only (is-offer-active (offer-id uint))
+  (match (map-get? offers { offer-id: offer-id })
+    offer (and (get active offer) (< stacks-block-height (get expiry-block offer)))
     false
   )
 )
